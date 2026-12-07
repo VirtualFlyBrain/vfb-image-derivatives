@@ -11,6 +11,8 @@ and NRRD as the Jenkins job. Differences from the Jenkins job:
   * alignment spaces are mapped explicitly (SPACES); any other space (JFRC2010, the 2017 VNC template, a
     'primary' alignment in an older space) is refused and listed, never written unwarped as if it were unisex;
   * every volume must come out on the target template's grid (KB dims) before anything is written;
+  * the H5J's voxel_size is not taken on trust (calibrated_voxel): it is rescaled when the file's image_size is
+    not the stored pixel grid, and voxel x pixels must come to the size of the template, or the file is skipped;
   * writes only <data>/VFB/i/xxxx/xxxx/VFB_xxxxxxxx/volume*.nrrd (the folder may be created), atomically,
     files and folder 777;
   * folders come from the KB (kbw) by the image key, as the Jenkins job did for H5Js missing from its JSON.
@@ -48,6 +50,76 @@ SOURCE_VOXEL = {'JFRC2': [0.622088, 0.622088, 0.622088], 'COURT2018': [0.4612588
                 'JFRC2013': [0.38, 0.38, 0.38]}
 
 
+# Voxel size. An H5J's `voxel_size` and `image_size` attributes describe the image the alignment produced; the
+# stack stored in the file can be a downsampled copy of it. JRC2018_VNC_MALE_63x files say voxel_size
+# (0.1882689, 0.1882689, 0.38) and image_size 1401x2851x422, and hold 572x1164x229 pixels: the stored stack is
+# 2.45x coarser than its voxel_size says. The loader used voxel_size as it stood, so 6,000+ male 63x nerve cords
+# were written at 0.41 scale in the corner of the volume (Sept-Nov 2026). The female equivalents carry the
+# stored grid's voxel_size (0.461122, 0.461122, 0.7) and were fine. Two checks now stand between an H5J and the
+# warp (calibrated_voxel): the stored voxel is voxel_size x image_size / stored dims, and voxel x dims must come
+# to the size of the template the stack is aligned to, which every aligned stack covers whatever its sampling.
+# EXTENT: template bounding boxes in um (X, Y, Z), from the grids Janelia delivers (about 250,000 stacks loaded
+# in Nov 2026, all consistent with each other).
+EXTENT = {'JRC2018F': (627.9, 292.1, 182.0), 'JRC2018M': (593.1, 282.8, 181.0), 'JRC2018U': (627.9, 293.7, 174.0),
+          'JRCVNC2018F': (264.2, 536.7, 143.5), 'JRCVNC2018M': (263.8, 536.7, 160.3), 'JRCVNC2018U': (264.2, 516.0, 153.3)}
+XY_TOL, Z_TOL = 0.03, 0.20          # stacks differ in depth (male brains of 181 and 208 um), not in width or height
+
+
+def calibrated_voxel(source, dims_xyz, voxel_xyz, image_size=None):
+    """(voxel size of the stored stack, note) for a stack of `dims_xyz` pixels aligned to `source`.
+
+    1. If the H5J's image_size differs from the stored dims, the stored voxel is voxel_size x image_size / dims.
+    2. voxel x dims must then come to the template's size (EXTENT). If it does not, the voxel is taken from the
+       grid itself (template size / dims) provided x and y agree; otherwise ValueError, so the file is skipped
+       and listed instead of written at the wrong scale.
+    Templates with no entry in EXTENT (the older spaces, calibrated in SOURCE_VOXEL) get step 1 only.
+    `note` says what was changed and why, or is None when the H5J's voxel_size was used as it stood."""
+    voxel = [float(v) for v in voxel_xyz]
+    if dims_xyz is None:
+        return voxel, None
+    dims = tuple(int(d) for d in dims_xyz)
+    said, grid, note = 'x'.join(f'{v:g}' for v in voxel), 'x'.join(str(d) for d in dims), None
+    if image_size is not None and len(image_size) == 3 and all(float(n) > 0 for n in image_size):
+        size = [float(n) for n in image_size]
+        if any(abs(n - d) / d > 0.005 for n, d in zip(size, dims)):
+            voxel = [round(v * n / d, 6) for v, n, d in zip(voxel, size, dims)]
+            note = (f'voxel_size {said} um is for image_size {"x".join(f"{n:g}" for n in size)}; the stack holds '
+                    f'{grid} px, so {"x".join(f"{v:g}" for v in voxel)} um')
+    ext = EXTENT.get(source)
+    if ext is None:
+        return voxel, note
+    off = [abs(v * d - e) / e for v, d, e in zip(voxel, dims, ext)]
+    if off[0] <= XY_TOL and off[1] <= XY_TOL and off[2] <= Z_TOL:
+        return voxel, note
+    vx, vy = ext[0] / dims[0], ext[1] / dims[1]
+    if abs(vx - vy) / vx > 0.01:
+        raise ValueError(f'voxel size {"x".join(f"{v:g}" for v in voxel)} um x {grid} px is not the size of {source} '
+                         f'({ext[0]:g}x{ext[1]:g}x{ext[2]:g} um) and the grid does not fit it either')
+    vz = voxel[2] if off[2] <= Z_TOL else ext[2] / dims[2]
+    fixed = [round((vx + vy) / 2, 6), round((vx + vy) / 2, 6), round(vz, 6)]
+    return fixed, (f'voxel_size {said} um in the H5J does not fit {source} at {grid} px; '
+                   f'used {"x".join(f"{v:g}" for v in fixed)} um (template size / pixels)')
+
+
+def stack_dims(info):
+    """(X, Y, Z) pixel dims from read_h5j_info, or None when it did not report them."""
+    try:
+        return int(info['width']), int(info['height']), int(info['frames'])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def h5j_image_size(path):
+    """The H5J's image_size attribute (X, Y, Z), or None."""
+    try:
+        import h5py
+        with h5py.File(path, 'r') as f:
+            v = f.attrs.get('image_size')
+            return None if v is None else [float(x) for x in v]
+    except Exception:
+        return None
+
+
 def templates_for(space):
     if OLD_BRAIN_SPACE.match(space or ''):
         return 'JFRC2', 'JRC2018U'
@@ -78,6 +150,11 @@ def patch_h5j_info(p):
         info['source_template'], info['target_template'] = pair
         if pair[0] in SOURCE_VOXEL:
             info['voxel_size'] = np.asarray(SOURCE_VOXEL[pair[0]], dtype=float)
+        voxel, note = calibrated_voxel(pair[0], stack_dims(info), info['voxel_size'],
+                                       None if pair[0] in SOURCE_VOXEL else h5j_image_size(path))
+        if note:
+            print(note, flush=True)
+            info['voxel_size'], info['voxel_note'] = np.asarray(voxel, dtype=float), note
         return info
     p.read_h5j_info = read_h5j_info
 
@@ -166,6 +243,12 @@ def plan(a):
         pair = templates_for(info['alignment_space'])
         if not pair:
             c['unsupported_space'] += 1; skipped.append([stem, f"unsupported alignment space {info['alignment_space']}"]); continue
+        try:
+            if calibrated_voxel(pair[0], stack_dims(info), SOURCE_VOXEL.get(pair[0], info['voxel_size']),
+                                None if pair[0] in SOURCE_VOXEL else h5j_image_size(path))[1]:
+                c['voxel_recalibrated'] += 1
+        except ValueError as e:
+            c['bad_voxel_size'] += 1; skipped.append([stem, str(e)]); continue
         target = specs[pair[1]]
         folder, why = choose_folder(index.get(h5j_key(stem) or '', {}), target['id'])
         if folder is None:
@@ -248,7 +331,7 @@ def load_one(p, item, fields, specs, a):
     else:
         atomic_nrrd(p, os.path.join(dest, 'volume.nrrd'), next(iter(vols.values())), header)
     os.unlink(path)
-    return 'written'
+    return 'written' + (f" ({info['voxel_note']})" if info.get('voxel_note') else '')
 
 
 def run(a):
