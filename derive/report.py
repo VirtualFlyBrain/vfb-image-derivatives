@@ -2,7 +2,7 @@
 
   python -m derive.report --run-dir /out/runs/<run> --state-dir /out/state [--no-state]
 """
-import argparse, glob, json, os, collections
+import argparse, glob, json, os, collections, time
 
 
 def main():
@@ -38,14 +38,16 @@ def main():
         fails = json.load(open(sp))
     except (OSError, ValueError):
         fails = {}
+    now = int(time.time())
     for r in results:
         f = fails.setdefault(r['key'], {})
         for out, v in r['results'].items():
             if str(v).startswith('error'):
                 f[out] = f.get(out, 0) + 1
+                f['_at'] = now                      # when it last failed: the planner retries once the volume is newer
             else:
                 f.pop(out, None)
-        if not f:
+        if not [k for k in f if k != '_at']:
             fails.pop(r['key'])
     tmp = sp + '.tmp'; json.dump(fails, open(tmp, 'w')); os.replace(tmp, sp)
 

@@ -11,13 +11,26 @@ Rules (per folder with a non-empty volume.nrrd):
   obj    volume.obj missing: link to volume_man.obj if that exists, else a point cloud;
          a real (non-link) volume.obj older than volume.nrrd is regenerated; a link is never replaced
   clean  legacy intermediates (volume_bounded*, *_th.wlz) older than 2 days, or older than volume.wlz
-Folders whose output failed on 3 consecutive runs (state/failures.json) are skipped and listed.
+Folders whose output failed on 3 consecutive runs (state/failures.json) are skipped and listed, until their
+volume.nrrd is rewritten: a volume newer than the last recorded failure is a different image and is tried again.
 """
 import argparse, glob, gzip, json, os, time
 
 INTERMEDIATES = ('volume_bounded.nrrd', 'volume_bounded.tif', 'volume_bounded.wlz', 'volume_bounded_th.wlz')
 CLEAN_AGE = 2 * 86400
 MAX_FAILS = 3
+
+
+def still_failing(entry, out, vol_mtime):
+    """True when `out` has failed MAX_FAILS runs in a row and the volume has not been rewritten since the last of them.
+
+    Without the second half a reloaded folder stays skipped for good: its count is only reset by a successful
+    attempt, and a skipped folder is never attempted (96 reloaded images had no thumbnail made, 2026-12-08).
+    Entries written before failures carried a time ('_at') keep the old behaviour."""
+    if entry.get(out, 0) < MAX_FAILS:
+        return False
+    at = entry.get('_at')
+    return not (at and vol_mtime and vol_mtime > at)
 
 
 def needs_for(rec, templates, now, outputs):
@@ -72,7 +85,7 @@ def main():
         fails = {}
 
     counts = {'folders': len(recs), 'with_volume': 0, 'thumb': 0, 'wlz': 0, 'obj_cloud': 0, 'obj_link': 0,
-              'clean_files': 0, 'no_template': 0, 'skipped_failing': 0}
+              'clean_files': 0, 'no_template': 0, 'skipped_failing': 0, 'retried_after_rewrite': 0}
     work, skipped, no_template = [], [], []
     if a.sample:
         full = [r for r in recs if r['root'] == 'data' and os.path.basename(r['dir']) in templates
@@ -97,9 +110,12 @@ def main():
             counts['with_volume'] += 1
         need = needs_for(r, templates, now, outputs)
         key = f"{r['root']}:{r['dir']}"
+        vol = r['files'].get('volume.nrrd')
         for out in list(need):
-            if fails.get(key, {}).get(out, 0) >= MAX_FAILS:
+            if still_failing(fails.get(key, {}), out, vol[0] if vol else None):
                 need.pop(out); skipped.append(f'{key} {out}'); counts['skipped_failing'] += 1
+            elif fails.get(key, {}).get(out, 0) >= MAX_FAILS:
+                counts['retried_after_rewrite'] += 1
         if need.get('thumb') == 'no-template':
             need.pop('thumb'); no_template.append(key); counts['no_template'] += 1
         if not need:
